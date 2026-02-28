@@ -6,18 +6,18 @@ import synthetic_config as cfg
 from design_points import make_sampling_points
 from gp_true import mean_true, cov_true, sample_gp
 from empirical_stats import empirical_mean_cov
-from data_processing import split_every_k, build_cov_blocks, train_val_split_blocks, zscore_params, save_artifacts
+from data_processing import build_cov_blocks, train_val_split_blocks, zscore_params
 from data_augmentation import augment_high_x
 from models import MeanNet, CovNet
 from train_utils import MeanDataset, CovDataset, train_mean_net, train_cov_net
-from inference import nkgpr_predict, baseline_rbf_predict, true_gp_posterior_mean
+from inference import nkgpr_predict, baseline_rbf_predict
 from evaluation import rmse, sse
 from plots import plot_sampling, plot_cov_diag, plot_prediction
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 print("[Run] device:", device)
 
-# ---------------- Part 1: Generate observed (empirical) mean/cov ----------------
+# ---------------- Part 1: Generate repeated samples and split indices ----------------
 np.random.seed(cfg.SEED)
 torch.manual_seed(cfg.SEED)
 
@@ -26,10 +26,26 @@ X_all = make_sampling_points()
 mu_true_all = mean_true(X_all)
 K_true_all = cov_true(X_all)
 
-Y_draws = sample_gp(X_all, n_draws=cfg.N_DRAWS, seed=cfg.SEED)  # (1200, R)
-# pick one realization as 'observed y' for conditioning inference
-y_one = Y_draws[:, 0].copy()
+Y_draws = sample_gp(X_all, n_draws=cfg.N_DRAWS, seed=cfg.SEED)  # (N_ALL, R)
+y_one = Y_draws[:, 0].copy()  # shown only for visualization
 
+# Split condition/train indices FIRST.
+n = X_all.size
+cond_idx = np.arange(0, n, cfg.COND_STRIDE, dtype=int)
+mask = np.ones(n, dtype=bool)
+mask[cond_idx] = False
+train_idx = np.nonzero(mask)[0]
+
+X_cond_raw = X_all[cond_idx]
+X_train_raw = X_all[train_idx]
+
+# Build empirical stats independently on each split.
+Y_cond = Y_draws[cond_idx, :]
+Y_train = Y_draws[train_idx, :]
+mu_cond_obs, K_cond_obs = empirical_mean_cov(Y_cond)
+mu_train_obs, K_train_obs = empirical_mean_cov(Y_train)
+
+# Optional global diagnostics only (not used to train/condition).
 mu_obs_all, K_obs_all = empirical_mean_cov(Y_draws)
 sigma_obs_all = np.sqrt(np.clip(np.diag(K_obs_all), 0.0, np.inf))
 
@@ -38,12 +54,8 @@ mean_max_abs = float(np.max(np.abs(mu_obs_all - mu_true_all)))
 print(f"[Part1] mu_obs vs mu_true: RMSE={mean_rmse:.4g}, max|err|={mean_max_abs:.4g}")
 print(f"[Part1] K_obs shape: {K_obs_all.shape}")
 
-(cond_idx, train_idx,
- X_cond_raw, mu_cond_obs, K_cond_obs,
- X_train_raw, mu_train_obs, K_train_obs) = split_every_k(X_all, mu_obs_all, K_obs_all, cfg.COND_STRIDE)
-
-# Conditioning observations come from the single realization y_one
-y_cond = y_one[cond_idx].copy()
+# Simplified mean-function posterior: use condition-set sample mean as conditioning values.
+y_cond = mu_cond_obs.copy()
 
 print("[Part1] conditioning size:", X_cond_raw.size, "training size:", X_train_raw.size)
 assert X_cond_raw.size + X_train_raw.size == cfg.N_ALL
@@ -106,7 +118,7 @@ if cfg.SAVE_MODELS:
     torch.save(cov_net.state_dict(), os.path.join(cfg.ARTIFACT_DIR, "cov_net.pth"))
     print("[Part2] Models saved to:", os.path.abspath(cfg.ARTIFACT_DIR))
 
-# ---------------- Part 3: Inference & comparison ----------------
+# ---------------- Part 3: Inference for mean-function posterior ----------------
 # Predict 20 evenly spaced points in [0,3]
 x_pred_raw = np.linspace(cfg.X_MIN, cfg.X_MAX, cfg.N_PRED, dtype=np.float64)
 
@@ -127,13 +139,6 @@ idx_nn = np.where(choose_left, left, right)
 idx_total_in_all = np.concatenate([cond_idx, idx_nn]).astype(int)
 K_noise_total = K_obs_all[np.ix_(idx_total_in_all, idx_total_in_all)].copy()
 K_noise_total = 0.5 * (K_noise_total + K_noise_total.T)
-
-# True GP posterior mean (ground truth for comparison)
-x_pred_sorted_true, mu_true_post, Sigma_true_post, x_sorted_true, mu_true_sorted, K_true_sorted, idx_cond_sorted_true, idx_pred_sorted_true = true_gp_posterior_mean(
-    x_cond_raw=X_cond_raw,
-    y_cond=y_cond,
-    x_pred_raw=x_pred_raw
-)
 
 # NKGPR posterior
 x_pred_sorted_n, mu_nkgpr, Sigma_nkgpr, x_sorted_n, mu_sorted_n, K_total_n, idx_cond_sorted_n, idx_pred_sorted_n = nkgpr_predict(
@@ -156,27 +161,28 @@ x_pred_sorted_b, mu_base, Sigma_base, x_sorted_b, Sigma_total_b, idx_cond_sorted
 )
 
 # Align predictions (they should match sorted pred x)
-assert np.allclose(x_pred_sorted_true, x_pred_sorted_n)
-assert np.allclose(x_pred_sorted_true, x_pred_sorted_b)
+assert np.allclose(x_pred_sorted_n, x_pred_sorted_b)
 
-var_true = np.clip(np.diag(Sigma_true_post), 0.0, np.inf)
 var_nkgpr = np.clip(np.diag(Sigma_nkgpr), 0.0, np.inf)
 var_base = np.clip(np.diag(Sigma_base), 0.0, np.inf)
 
-# Metrics: compare posterior means against TRUE posterior mean
-rmse_n = rmse(mu_nkgpr, mu_true_post)
-rmse_b = rmse(mu_base, mu_true_post)
-sse_n = sse(mu_nkgpr, mu_true_post)
-sse_b = sse(mu_base, mu_true_post)
+# Reference target for mean-function prediction.
+mu_true_ref = mean_true(x_pred_sorted_n)
 
-print(f"[Part3] Compare to TRUE posterior mean on {cfg.N_PRED} points:")
+# Metrics: compare posterior means against true mean function.
+rmse_n = rmse(mu_nkgpr, mu_true_ref)
+rmse_b = rmse(mu_base, mu_true_ref)
+sse_n = sse(mu_nkgpr, mu_true_ref)
+sse_b = sse(mu_base, mu_true_ref)
+
+print(f"[Part3] Compare to TRUE mean function on {cfg.N_PRED} points:")
 print(f"        NKGPR   RMSE={rmse_n:.6g}  SSE={sse_n:.6g}")
 print(f"        Baseline RMSE={rmse_b:.6g}  SSE={sse_b:.6g}")
 
 # ---------------- Plots ----------------
 plot_sampling(X_all, y_one, mu_true_all, mu_obs_all, sigma_obs_all, title_suffix="")
 plot_cov_diag(X_all, sigma_obs_all, title_suffix="")
-plot_prediction(X_all, y_one, x_pred_sorted_true, mu_true_post, mu_nkgpr, var_nkgpr, mu_base, var_base, title_suffix="")
+plot_prediction(X_cond_raw, y_cond, x_pred_sorted_n, mu_true_ref, mu_nkgpr, var_nkgpr, mu_base, var_base, title_suffix=" (condition on sample mean)")
 
 # Keep variables visible in PyCharm scientific mode:
 # X_all, mu_true_all, mu_obs_all, K_obs_all, X_cond_raw, y_cond, x_pred_raw,

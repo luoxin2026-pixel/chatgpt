@@ -23,11 +23,11 @@ def plot_cov_diag(X_all, sigma_obs, title_suffix=""):
     plt.tight_layout()
     plt.show()
 
-def plot_prediction(x_cond, y_cond, x_pred, mu_true_post, mu_nkgpr, var_nkgpr, mu_base, var_base, title_suffix=""):
+def plot_prediction(x_cond, y_cond, x_pred, mu_ref, mu_nkgpr, var_nkgpr, mu_base, var_base, title_suffix=""):
     plt.figure()
     plt.scatter(x_cond, y_cond, s=24, alpha=0.8, label="conditioning observations")
-    # true posterior mean
-    plt.plot(x_pred, mu_true_post, linewidth=2.5, label="true GP posterior mean")
+    # reference mean curve
+    plt.plot(x_pred, mu_ref, linewidth=2.5, label="reference mean")
 
     sd_n = np.sqrt(np.clip(var_nkgpr, 0.0, np.inf))
     plt.plot(x_pred, mu_nkgpr, linewidth=2.0, label="NKGPR mean")
